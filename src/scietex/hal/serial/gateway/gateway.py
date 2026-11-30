@@ -13,6 +13,12 @@ Concurrency: the bus is one physical line, so all bus access is serialized by
 a single `asyncio.Lock`. The framer is swapped only when the target device's
 framer differs from the currently-installed one (smart swap).
 
+Every frame is preceded by the RTU-mandated inter-frame silence (3.5 character
+times, floored at 5 ms) measured from the end of the previous transaction. A
+slave that just heard a foreign frame keeps it in its receive buffer until its
+idle-gap timer fires; transmitting too early appends the next request to that
+frame, the CRC fails, and the slave answers nothing at all.
+
 Both the wait for the lock and the time a request may hold it are bounded:
 `GatewayConfig.request_timeout` (scaled by `GatewayConfig.bus_queue_depth`) and
 `GatewayConfig.bus_timeout`. A wedged device therefore costs at most one hold
@@ -67,6 +73,18 @@ _TARGET_FAILED = 0x0B
 # Modbus exception code for "server device busy": the request was never put on
 # the wire, so the target device must not be reported as failed.
 _SERVER_DEVICE_BUSY = 0x06
+
+# RTU requires 3.5 character times of silence between frames. One character is
+# 11 bits on 8N1 (start + 8 data + stop). The floor keeps scheduling jitter from
+# shrinking the gap below the standard at high baud rates.
+_RTU_SILENCE_CHARS = 3.5
+_BITS_PER_CHARACTER = 11
+_MIN_INTER_FRAME_SILENCE = 0.005
+
+
+def _inter_frame_silence(baudrate: int) -> float:
+    """Mandatory silence between two RTU frames, in seconds."""
+    return max(_RTU_SILENCE_CHARS * _BITS_PER_CHARACTER / baudrate, _MIN_INTER_FRAME_SILENCE)
 
 
 def _resolved_budget(name: str, value: float | None) -> float:
@@ -147,6 +165,11 @@ class ModbusGateway:
         # would sleep forever while holding the bus.
         self._resync_window = _resolved_budget("resync_window", config.resync_window)
         self._resync_deadline: float | None = None
+        # Frozen like the budgets: a later baudrate change must not silently
+        # alter the gap the gateway enforces. None means no frame has been sent
+        # yet, so the first transaction after a connect is not delayed.
+        self._silence_between_frames = _inter_frame_silence(config.serial.baudrate)
+        self._last_bus_activity: float | None = None
 
     # -- telemetry ---------------------------------------------------------
 
@@ -195,9 +218,12 @@ class ModbusGateway:
 
         The resync state is cleared too: a stopped gateway has no transport to
         resynchronize, and a restart that inherited the deadline would pay a
-        close/reopen plus the quarantine sleep before its first request.
+        close/reopen plus the quarantine sleep before its first request. The
+        last-activity mark is dropped for the same reason: a fresh port has no
+        frame before it that requires an inter-frame gap.
         """
         self._resync_deadline = None
+        self._last_bus_activity = None
         if self._bus is None:
             return
         self._bus.close()
@@ -381,6 +407,20 @@ class ModbusGateway:
         if not await self._bus.connect():
             raise GatewayError(f"Gateway bus could not be opened on {self.config.serial.port}")
 
+    async def _await_inter_frame_silence(self) -> None:
+        """Sleep out the mandatory RTU gap before the next frame.
+
+        The caller holds the bus lock, so no other request can slip its frame
+        into the gap. Nothing is slept before the first frame after a connect,
+        and nothing is slept when the previous transaction is already far
+        enough in the past.
+        """
+        if self._last_bus_activity is None:
+            return
+        remaining = self._silence_between_frames - (time.monotonic() - self._last_bus_activity)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+
     async def _forward(
         self, device_id: int, request: ModbusPDU, runtime: _DeviceRuntime
     ) -> ModbusPDU:
@@ -426,9 +466,15 @@ class ModbusGateway:
 
         try:
             await self._resync_bus(bus)
-            vendor_response = await self._execute_within_hold(
-                bus, runtime, vendor_request, device_id
-            )
+            try:
+                vendor_response = await self._execute_within_hold(
+                    bus, runtime, vendor_request, device_id
+                )
+            finally:
+                # Success, a Modbus exception response, and a hold expiry all
+                # end the transaction here; the next frame must wait its gap
+                # from this instant.
+                self._last_bus_activity = time.monotonic()
         finally:
             self._lock.release()
 
@@ -562,8 +608,9 @@ class ModbusGateway:
         runtime: _DeviceRuntime,
         vendor_request: ModbusPDU,
     ) -> ModbusPDU:
-        """Reconnect if needed, install the device framer, and execute."""
+        """Reconnect if needed, wait out the inter-frame gap, install the framer, and execute."""
         await self._ensure_connected()
+        await self._await_inter_frame_silence()
         if self._current_framer is not runtime.framer:
             bus.ctx.framer = runtime.framer
             self._current_framer = runtime.framer

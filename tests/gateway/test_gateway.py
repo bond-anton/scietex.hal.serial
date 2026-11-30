@@ -23,7 +23,7 @@ try:
         GatewayDeviceConfig,
     )
     from src.scietex.hal.serial.gateway.exceptions import GatewayConfigError
-    from src.scietex.hal.serial.gateway.gateway import ModbusGateway
+    from src.scietex.hal.serial.gateway.gateway import ModbusGateway, _inter_frame_silence
     from src.scietex.hal.serial.server.rs485_server import RS485Server
 except ModuleNotFoundError:
     from scietex.hal.serial.config import ModbusSerialConnectionConfig
@@ -33,7 +33,7 @@ except ModuleNotFoundError:
         GatewayDeviceConfig,
     )
     from scietex.hal.serial.gateway.exceptions import GatewayConfigError
-    from scietex.hal.serial.gateway.gateway import ModbusGateway
+    from scietex.hal.serial.gateway.gateway import ModbusGateway, _inter_frame_silence
     from scietex.hal.serial.server.rs485_server import RS485Server
 
 
@@ -612,6 +612,7 @@ class _ScriptedBus:
         self.connects = 0
         self.closes = 0
         self.hold_durations: list[float] = []
+        self.execute_starts: list[float] = []
 
     def close(self) -> None:
         self.closes += 1
@@ -627,6 +628,7 @@ class _ScriptedBus:
 
     async def execute(self, no_response_expected, request):
         started = time.monotonic()
+        self.execute_starts.append(started)
         await asyncio.sleep(self.hold_delay)
         self.hold_durations.append(time.monotonic() - started)
         result = self._next(self._execute_results)
@@ -652,6 +654,56 @@ def _scripted_gateway(
     gateway._build_runtimes()
     gateway._bus = bus
     return gateway, config
+
+
+def test_inter_frame_silence_applies_the_floor_at_19200():
+    """3.5 characters at 19200 fit in less than 5 ms, so the floor applies."""
+    assert _inter_frame_silence(19200) == pytest.approx(0.005)
+
+
+def test_inter_frame_silence_grows_at_low_baud():
+    """At 1200 baud the 3.5-character gap dominates the floor."""
+    assert _inter_frame_silence(1200) == pytest.approx(3.5 * 11 / 1200)
+    assert _inter_frame_silence(1200) > _inter_frame_silence(19200)
+
+
+@pytest.mark.asyncio
+async def test_consecutive_transactions_keep_the_inter_frame_silence(vsp_fixture, logger_fixture):
+    """Two back-to-back requests are separated by at least the RTU gap."""
+    bus = _ScriptedBus(execute_results=[ReadHoldingRegistersResponse(registers=[7])])
+    gateway, _ = _scripted_gateway(vsp_fixture, logger_fixture, bus)
+    for _ in range(2):
+        response = await gateway.handle_request(
+            1, ReadHoldingRegistersRequest(address=0, count=1, dev_id=1)
+        )
+        assert isinstance(response, ReadHoldingRegistersResponse)
+
+    assert gateway._silence_between_frames == pytest.approx(0.005)
+    gap = bus.execute_starts[1] - bus.execute_starts[0]
+    assert gap >= gateway._silence_between_frames
+
+
+@pytest.mark.asyncio
+async def test_first_transaction_after_connect_is_not_delayed(
+    vsp_fixture, logger_fixture, monkeypatch
+):
+    """A fresh gateway has no previous frame, so the first send is not delayed."""
+    slept: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(delay, *args, **kwargs):
+        slept.append(delay)
+        return await real_sleep(delay, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "sleep", recording_sleep)
+    bus = _ScriptedBus(execute_results=[ReadHoldingRegistersResponse(registers=[7])])
+    gateway, _ = _scripted_gateway(vsp_fixture, logger_fixture, bus)
+    assert gateway._last_bus_activity is None
+
+    await gateway.handle_request(1, ReadHoldingRegistersRequest(address=0, count=1, dev_id=1))
+
+    assert gateway._silence_between_frames not in slept
+    assert gateway._last_bus_activity is not None
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-11-30
+
+### Fixed
+
+- The Modbus gateway now enforces the RTU inter-frame silence before every
+  request: 3.5 character times on an 8N1 line (11 bits per character), floored
+  at 5 ms, measured from the end of the previous transaction. Without it the
+  next request was transmitted about 0.4 ms after the previous reply, and a
+  slave that had just heard a foreign frame kept that frame in its receive
+  buffer until its idle-gap timer fired; the appended request failed its CRC and
+  the slave answered nothing. The delay is applied while the bus lock is held
+  and covers the normal, abandoned-transaction, and post-resync paths; the first
+  request after a connect is not delayed.
+
 ## [2.7.0] - 2026-11-25
 
 ### Added
