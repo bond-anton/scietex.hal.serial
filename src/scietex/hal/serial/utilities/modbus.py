@@ -260,7 +260,8 @@ async def modbus_execute(
                 )
             if raise_on_error:
                 raise ModbusOperationError(
-                    f"{client.comm_params.comm_name}: Modbus exception on request execute: {e}"
+                    f"{client.comm_params.comm_name}: Modbus exception on request execute: {e}",
+                    getattr(e, "exception_code", None),
                 ) from e
         return None
     finally:
@@ -277,7 +278,8 @@ async def modbus_execute(
             )
         if raise_on_error:
             raise ModbusOperationError(
-                f"{client.comm_params.comm_name}: Received exception from device: {response}"
+                f"{client.comm_params.comm_name}: Received exception from device: {response}",
+                response.exception_code,
             )
         return None
     return response
@@ -382,7 +384,8 @@ async def modbus_read_registers(
             )
         if raise_on_error:
             raise ModbusOperationError(
-                f"{client.comm_params.comm_name}: Modbus exception on read registers: {e}"
+                f"{client.comm_params.comm_name}: Modbus exception on read registers: {e}",
+                getattr(e, "exception_code", None),
             ) from e
         return None
     finally:
@@ -399,7 +402,8 @@ async def modbus_read_registers(
                 )
             if raise_on_error:
                 raise ModbusOperationError(
-                    f"{client.comm_params.comm_name}: Received exception from device: {response}"
+                    f"{client.comm_params.comm_name}: Received exception from device: {response}",
+                    response.exception_code,
                 )
             return None
         if hasattr(response, "registers"):
@@ -652,7 +656,8 @@ async def modbus_write_registers(
                 )
             if raise_on_error:
                 raise ModbusOperationError(
-                    f"{client.comm_params.comm_name}: Modbus exception on write register: {e}"
+                    f"{client.comm_params.comm_name}: Modbus exception on write register: {e}",
+                    getattr(e, "exception_code", None),
                 ) from e
             return None
     finally:
@@ -671,7 +676,8 @@ async def modbus_write_registers(
                 if raise_on_error:
                     raise ModbusOperationError(
                         f"{client.comm_params.comm_name}: "
-                        f"Received exception from device: {response}"
+                        f"Received exception from device: {response}",
+                        response.exception_code,
                     )
             return None
         if hasattr(response, "registers"):
@@ -766,7 +772,8 @@ async def modbus_write_register(
                 )
             if raise_on_error:
                 raise ModbusOperationError(
-                    f"{client.comm_params.comm_name}: Modbus exception on write register: {e}"
+                    f"{client.comm_params.comm_name}: Modbus exception on write register: {e}",
+                    getattr(e, "exception_code", None),
                 ) from e
         return None
     if manage_connection:
@@ -782,7 +789,8 @@ async def modbus_write_register(
             )
         if raise_on_error:
             raise ModbusOperationError(
-                f"{client.comm_params.comm_name}: Received exception from device: {response}"
+                f"{client.comm_params.comm_name}: Received exception from device: {response}",
+                response.exception_code,
             )
         return None
     if hasattr(response, "registers"):

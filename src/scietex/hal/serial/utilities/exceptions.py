@@ -23,4 +23,19 @@ class ModbusOperationError(Exception):
 
     Attributes:
         message (str): Error message describing the issue.
+        exception_code (int | None): Modbus exception code returned by the device when the
+            failure was an error response (for example ``2`` for illegal data address), or
+            ``None`` when no device-level exception code is available.
     """
+
+    def __init__(self, message: str, exception_code: int | None = None) -> None:
+        """
+        Initialize the exception.
+
+        Args:
+            message (str): Error message describing the issue.
+            exception_code (int | None, optional): Modbus exception code from the device, if
+                the failure was an error response. Defaults to None.
+        """
+        super().__init__(message)
+        self.exception_code = exception_code

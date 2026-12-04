@@ -1,8 +1,11 @@
 """Tests for the strict Modbus error contract (``raise_on_error`` / ``ModbusOperationError``)."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pymodbus import ModbusException
+from pymodbus.pdu import ExceptionResponse, ModbusPDU
 
 try:
     from src.scietex.hal.serial import ModbusOperationError as TopLevelError
@@ -10,6 +13,7 @@ try:
     from src.scietex.hal.serial.config import ModbusSerialConnectionConfig as Config
     from src.scietex.hal.serial.utilities import ModbusOperationError
     from src.scietex.hal.serial.utilities.modbus import (
+        modbus_execute,
         modbus_get_client,
         modbus_read_registers,
         modbus_write_register,
@@ -21,6 +25,7 @@ except ModuleNotFoundError:
     from scietex.hal.serial.config import ModbusSerialConnectionConfig as Config
     from scietex.hal.serial.utilities import ModbusOperationError
     from scietex.hal.serial.utilities.modbus import (
+        modbus_execute,
         modbus_get_client,
         modbus_read_registers,
         modbus_write_register,
@@ -29,6 +34,24 @@ except ModuleNotFoundError:
 
 
 NONEXISTENT_PORT = "/dev/nonexistent_port_xyz"
+
+
+class _CodedModbusException(ModbusException):
+    """A pymodbus exception that carries an exception code, like a device error."""
+
+    def __init__(self, message: str, exception_code: int) -> None:
+        super().__init__(message)
+        self.exception_code = exception_code
+
+
+def _stub_client(**responses: object) -> AsyncMock:
+    """Return a connected client mock whose named async methods return ``responses``."""
+    client = AsyncMock()
+    client.connected = True
+    client.comm_params = SimpleNamespace(comm_name="TEST")
+    for name, response in responses.items():
+        setattr(client, name, AsyncMock(return_value=response))
+    return client
 
 
 def _client_config() -> Config:
@@ -171,3 +194,83 @@ async def test_modbus_write_register_no_response_expected_connected(rs485_srv, c
     )
     assert result is None
     await rs485_srv.stop()
+
+
+def test_operation_error_without_code_is_none() -> None:
+    """Single-argument construction keeps working and leaves ``exception_code`` unset."""
+    exc = ModbusOperationError("boom")
+    assert str(exc) == "boom"
+    assert exc.exception_code is None
+
+
+@pytest.mark.asyncio
+async def test_connection_failure_has_no_exception_code() -> None:
+    """A transport-level failure carries no device exception code."""
+    client = modbus_get_client(_client_config())
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_read_registers(client, start_register=0, count=1, device_id=1)
+    assert exc_info.value.exception_code is None
+
+
+@pytest.mark.asyncio
+async def test_execute_error_response_carries_exception_code() -> None:
+    """An error response exposes its exception code and keeps the message unchanged."""
+    response = ExceptionResponse(0x03, exception_code=0x02)
+    client = _stub_client(execute=response)
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_execute(client, ModbusPDU(), manage_connection=False)
+    assert exc_info.value.exception_code == 2
+    assert str(exc_info.value) == f"TEST: Received exception from device: {response}"
+
+
+@pytest.mark.asyncio
+async def test_read_error_response_carries_exception_code() -> None:
+    """The read wrapper forwards the exception code from the error response."""
+    response = ExceptionResponse(0x03, exception_code=0x02)
+    client = _stub_client(read_holding_registers=response)
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_read_registers(client, count=1, manage_connection=False)
+    assert exc_info.value.exception_code == 2
+    assert str(exc_info.value) == f"TEST: Received exception from device: {response}"
+
+
+@pytest.mark.asyncio
+async def test_write_registers_error_response_carries_exception_code() -> None:
+    """The multi-register write forwards the exception code from the error response."""
+    response = ExceptionResponse(0x10, exception_code=0x02)
+    client = _stub_client(write_registers=response)
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_write_registers(client, register=0, value=[1], manage_connection=False)
+    assert exc_info.value.exception_code == 2
+    assert str(exc_info.value) == f"TEST: Received exception from device: {response}"
+
+
+@pytest.mark.asyncio
+async def test_write_register_error_response_carries_exception_code() -> None:
+    """The single-register write forwards the exception code from the error response."""
+    response = ExceptionResponse(0x06, exception_code=0x02)
+    client = _stub_client(write_register=response)
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_write_register(client, register=0, value=1, manage_connection=False)
+    assert exc_info.value.exception_code == 2
+    assert str(exc_info.value) == f"TEST: Received exception from device: {response}"
+
+
+@pytest.mark.asyncio
+async def test_execute_modbus_exception_forwards_exception_code() -> None:
+    """A pymodbus exception carrying ``exception_code`` forwards it to the library error."""
+    client = _stub_client()
+    client.execute.side_effect = _CodedModbusException("boom", 0x06)
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_execute(client, ModbusPDU(), manage_connection=False)
+    assert exc_info.value.exception_code == 6
+
+
+@pytest.mark.asyncio
+async def test_execute_modbus_exception_without_code_is_none() -> None:
+    """A pymodbus exception without ``exception_code`` leaves the attribute unset."""
+    client = _stub_client()
+    client.execute.side_effect = ModbusException("boom")
+    with pytest.raises(ModbusOperationError) as exc_info:
+        await modbus_execute(client, ModbusPDU(), manage_connection=False)
+    assert exc_info.value.exception_code is None

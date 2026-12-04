@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.2] - 2026-12-04
+
+### Added
+
+- `ModbusOperationError` now exposes the device's Modbus exception code as the
+  `exception_code` attribute, or `None` when the failure is transport-level or
+  otherwise has no device code. Callers can distinguish an unimplemented
+  register (`0x02`, illegal data address) from a real bus failure. Existing
+  single-argument construction is unchanged.
+
 ## [2.7.1] - 2026-11-30
 
 ### Fixed
